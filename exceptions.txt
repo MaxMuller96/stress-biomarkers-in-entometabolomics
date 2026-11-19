@@ -1,3 +1,8 @@
+aniline
+Luteolin 7-O-[beta-D-glucuronosyl-(1->2)-beta-D-glucuronide]-4'-O-beta-D-glucuronide
+collagen
+carnosin
+angiontensin
 Metabolite M6
 glutamate glutamate
 lead

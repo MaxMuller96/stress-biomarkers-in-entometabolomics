@@ -79,3 +79,12 @@ glutamate ﬁnally
 glutamate dehydrogenase
 conversion glutamate
 response100 glutamate
+cdp-diacylglycerol
+phosphatidylserine
+phosphatidylcholine
+phosphatidylglycerol
+lyso-phosphatidylcholine
+phosphatidylethanolamine
+lysophosphatidylcholine
+levels glutamate
+

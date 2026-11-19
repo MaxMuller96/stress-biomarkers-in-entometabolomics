@@ -4,7 +4,6 @@ import csv
 import sys
 import logging
 import unicodedata
-import urllib.parse
 import argparse
 from collections import defaultdict, Counter
 from functools import lru_cache
@@ -15,7 +14,6 @@ from pdfminer.high_level import extract_text
 import requests
 from rapidfuzz import fuzz, process
 import xml.etree.ElementTree as ET
-import pickle
 
 csv.field_size_limit(sys.maxsize)
 
@@ -123,6 +121,17 @@ def load_fuzzy_exceptions(path="fuzzy_exceptions.txt"):
         }
 
 EXCLUDED_FUZZY_QUERIES = load_fuzzy_exceptions()
+
+
+def load_exact_exceptions(path="exact_exceptions.txt"):
+    with open(path, encoding="utf-8") as f:
+        return {
+            normalize(line.strip())
+            for line in f
+            if line.strip()
+        }
+
+EXCLUDED_EXACT_QUERIES = load_exact_exceptions()
 
 def extract_words(text):
     text = _hyphen_break_re.sub('', text)
@@ -559,8 +568,11 @@ def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg)
         else:
             continue
 
-        name = normalize(entry["NAME"])
-        if name in EXCLUDED_METABOLITES:
+        if normalize(entry["NAME"]) in EXCLUDED_METABOLITES:
+            continue
+
+        if ng in EXCLUDED_EXACT_QUERIES:
+            print(f"[EXACT EXCLUDED] {ng}")
             continue
 
         hmdb_id = entry["HMDB/LMP_ID"]
