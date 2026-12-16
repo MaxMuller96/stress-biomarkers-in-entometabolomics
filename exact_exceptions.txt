@@ -39,7 +39,10 @@ angiontensin
 palmitoyl sphingomyelin
 phenylamine
 prostaglandins
-
+glutamate phosphoric
+acetate choline
+sphinganine palmitoyl
+diamide
 
 
 

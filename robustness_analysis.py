@@ -9,8 +9,11 @@ Expected gold CSV columns:
 - pdf
 - metabolite
 
-Matching is done case-insensitively and uses InChIKey when available in predictions,
-otherwise metabolite name.
+Optional gold CSV columns:
+- compound_name (preferred display name in per-PDF FN output)
+
+Matching is done case-insensitively and uses the first InChIKey block (up to the
+first hyphen, max 14 chars) when available in predictions, otherwise metabolite name.
 """
 
 import argparse
@@ -51,8 +54,15 @@ def parse_float_list(s: str) -> List[float]:
     return [float(x.strip()) for x in s.split(",") if x.strip()]
 
 
+def read_gold_table(path: Path) -> pd.DataFrame:
+    path = Path(path)
+    if path.suffix.lower() in ('.xlsx', '.xls'):
+        return pd.read_excel(path, dtype=str)
+    return pd.read_csv(path, sep=';', encoding='utf-8-sig')
+
+
 def load_gold(gold_csv: Path) -> Dict[str, Set[str]]:
-    df = pd.read_csv(gold_csv, sep=';', encoding='utf-8-sig')
+    df = read_gold_table(gold_csv)
     required = {"pdf", "metabolite"}
     missing = required - set(df.columns)
     if missing:
@@ -61,11 +71,36 @@ def load_gold(gold_csv: Path) -> Dict[str, Set[str]]:
     gold: Dict[str, Set[str]] = {}
     for _, row in df.iterrows():
         pdf = str(row["pdf"]).strip()
-        met = str(row["metabolite"]).strip().lower()
-        if not pdf or not met or met == "nan":
+        met = normalize_gold_match_value(row["metabolite"])
+        if not pdf or not met:
             continue
         gold.setdefault(pdf, set()).add(met)
     return gold
+
+
+def load_gold_details(gold_csv: Path) -> Dict[str, Dict[str, Set[str]]]:
+    df = read_gold_table(gold_csv)
+    required = {"pdf", "metabolite"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Gold CSV is missing required columns: {sorted(missing)}")
+
+    details: Dict[str, Dict[str, Set[str]]] = {}
+    for _, row in df.iterrows():
+        pdf = str(row["pdf"]).strip()
+        raw_met = str(row["metabolite"]).strip()
+        compound_name = str(row.get("compound_name", "")).strip()
+        display_name = compound_name or raw_met
+        key = normalize_gold_match_value(row["metabolite"])
+
+        if not pdf or not key or not display_name:
+            continue
+
+        if pdf not in details:
+            details[pdf] = {}
+        details[pdf].setdefault(key, set()).add(display_name)
+
+    return details
 
 
 def normalize_prediction_value(v: object) -> str:
@@ -75,6 +110,30 @@ def normalize_prediction_value(v: object) -> str:
     if not s or s.lower() == "nan":
         return ""
     return s.lower()
+
+
+def normalize_inchikey_first_block(v: object) -> str:
+    s = normalize_prediction_value(v)
+    if not s:
+        return ""
+    return s.split("-", 1)[0][:14]
+
+
+def is_inchikey_like(v: object) -> bool:
+    s = normalize_prediction_value(v)
+    if not s:
+        return False
+    compact = s.replace("-", "")
+    return compact.isalpha() and len(compact) in {14, 25}
+
+
+def normalize_gold_match_value(v: object) -> str:
+    s = normalize_prediction_value(v)
+    if not s:
+        return ""
+    if is_inchikey_like(s):
+        return normalize_inchikey_first_block(s)
+    return s
 
 
 def load_predictions(output_xlsx: Path) -> Dict[str, Set[str]]:
@@ -95,7 +154,7 @@ def load_predictions(output_xlsx: Path) -> Dict[str, Set[str]]:
         if not pdf:
             continue
 
-        inchikey = normalize_prediction_value(row.get("InChIKey", ""))
+        inchikey = normalize_inchikey_first_block(row.get("InChIKey", ""))
         name = normalize_prediction_value(row.get("Metabolite name", ""))
         key = inchikey or name
         if not key:
@@ -103,6 +162,94 @@ def load_predictions(output_xlsx: Path) -> Dict[str, Set[str]]:
 
         preds.setdefault(pdf, set()).add(key)
     return preds   
+
+
+def load_prediction_details(output_xlsx: Path) -> Dict[str, Dict[str, Set[str]]]:
+    df = pd.read_excel(output_xlsx)
+    required_any = [("InChIKey", "Metabolite name")]
+    if not all(any(c in df.columns for c in group) for group in required_any):
+        raise ValueError(
+            "Prediction output must contain at least one of InChIKey or Metabolite name columns."
+        )
+    if "DOI references" not in df.columns:
+        raise ValueError(
+            "Prediction output is missing 'DOI references'. Please update Stressbiomarkers_insects.py to include it in results."
+        )
+
+    details: Dict[str, Dict[str, Set[str]]] = {}
+
+    def split_identifiers(raw_value: object) -> List[str]:
+        text = str(raw_value or "").strip()
+        if not text:
+            return []
+        parts = [p.strip() for p in text.replace("\r", "\n").split("\n")]
+        return [p for p in parts if p]
+
+    for _, row in df.iterrows():
+        pdf = str(row.get("DOI references", "")).strip()
+        if not pdf:
+            continue
+
+        inchikey = normalize_inchikey_first_block(row.get("InChIKey", ""))
+        db_name = str(row.get("Metabolite name", "")).strip()
+        name_key = normalize_prediction_value(row.get("Metabolite name", ""))
+        key = inchikey or name_key
+        if not key:
+            continue
+
+        matched_identifier_parts = split_identifiers(row.get("Fuzzy query", ""))
+        if not matched_identifier_parts:
+            matched_identifier_parts = split_identifiers(row.get("Matched name/synonym", ""))
+        if not matched_identifier_parts and db_name:
+            matched_identifier_parts = [db_name]
+        if not matched_identifier_parts:
+            matched_identifier_parts = [key]
+
+        if pdf not in details:
+            details[pdf] = {}
+        details[pdf].setdefault(key, set()).update(matched_identifier_parts)
+
+    return details
+
+
+def build_per_pdf_screening_rows(
+    gold_details: Dict[str, Dict[str, Set[str]]],
+    pred_details: Dict[str, Dict[str, Set[str]]],
+) -> List[Dict[str, object]]:
+    rows: List[Dict[str, object]] = []
+
+    all_pdfs = sorted(set(gold_details.keys()) | set(pred_details.keys()))
+    for pdf in all_pdfs:
+        g_map = gold_details.get(pdf, {})
+        p_map = pred_details.get(pdf, {})
+
+        g_keys = set(g_map.keys())
+        p_keys = set(p_map.keys())
+
+        tp_keys = p_keys & g_keys
+        fp_keys = p_keys - g_keys
+        fn_keys = g_keys - p_keys
+
+        fp_names: List[str] = []
+        for key in sorted(fp_keys):
+            fp_names.extend(sorted(x for x in p_map.get(key, set()) if str(x).strip()))
+
+        fn_names: List[str] = []
+        for key in sorted(fn_keys):
+            fn_names.extend(sorted(x for x in g_map.get(key, set()) if str(x).strip()))
+
+        rows.append(
+            {
+                "DOI references": pdf,
+                "tp": len(tp_keys),
+                "fp": len(fp_keys),
+                "fn": len(fn_keys),
+                "fp_metabolites_exact_matches": "; ".join(dict.fromkeys(fp_names)),
+                "fn_metabolites_pdf_names": "; ".join(dict.fromkeys(fn_names)),
+            }
+        )
+
+    return rows
 
 
 def compute_metrics(
@@ -194,7 +341,7 @@ def main() -> None:
     ap.add_argument("--taxon-path", default=DEFAULT_TAXON_PATH)
     ap.add_argument(
         "--gold-csv",
-        default=str(Path(__file__).resolve().parent / "gold.csv"),
+        default=str(Path(__file__).resolve().parent / "Gold2.xlsx"),
         help="CSV with columns: pdf, metabolite",
     )
     ap.add_argument("--work-dir", default="robustness_runs")
@@ -304,10 +451,19 @@ def main() -> None:
         try:
             preds = load_predictions(output_xlsx)
             gold = load_gold(gold_csv)
+            pred_details = load_prediction_details(output_xlsx)
+            gold_details = load_gold_details(gold_csv)
             
             metrics = compute_metrics(gold, preds)
             row.update(metrics)
             row["error"] = ""
+
+            per_pdf_rows = build_per_pdf_screening_rows(gold_details, pred_details)
+            per_pdf_df = pd.DataFrame(per_pdf_rows)
+            per_pdf_csv = run_dir / "per_pdf_screening.csv"
+            per_pdf_df.to_csv(per_pdf_csv, index=False, encoding="utf-8-sig")
+            per_pdf_xlsx = run_dir / "per_pdf_screening.xlsx"
+            per_pdf_df.to_excel(per_pdf_xlsx, index=False, sheet_name="per_pdf_screening")
         except Exception as ex:
             row.update(
                 {

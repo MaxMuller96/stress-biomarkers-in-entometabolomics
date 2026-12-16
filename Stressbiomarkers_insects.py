@@ -10,12 +10,20 @@ from functools import lru_cache
 from datetime import datetime
 
 import pandas as pd
-from pdfminer.high_level import extract_text
+from pdfminer.high_level import extract_text, extract_pages
+from pdfminer.layout import LTTextContainer, LTTextLine, LTChar
 import requests
 from rapidfuzz import fuzz, process
 import xml.etree.ElementTree as ET
 
 csv.field_size_limit(sys.maxsize)
+
+# Ensure Windows consoles and subprocess captures do not abort on Unicode from PDFs.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 # Constants
 HMDB_DELIMITER_SAMPLE_SIZE = 8192  # Bytes to read for delimiter detection
@@ -27,7 +35,7 @@ POSITIVE_MATCH_CACHE = {}
 NEGATIVE_MATCH_CACHE = set()
 
 # Paths (update as needed; can be overridden via CLI)
-PDF_DIR = r"D:/data/Max/stress-biomarkers-in-entometabolomics/pdfs"
+PDF_DIR = r"D:/data/Max/stress-biomarkers-in-entometabolomics/pdfs_crossval2"
 HMDB_PATH = r"D:/data/Max/stress-biomarkers-in-entometabolomics/hmdb_metabolites/hmdb_metabolites.xml"
 LIPDMAPS_PATH = r"D:/data/Max/stress-biomarkers-in-entometabolomics/lipidmaps/lipidmaps.sdf"
 TAXON_PATH = r"D:/data/Max/stress-biomarkers-in-entometabolomics/Taxon/Taxon.txt"
@@ -40,9 +48,10 @@ TOKEN_MIN_LEN = 4
 FUZZY_THRESHOLD = 90
 FUZZY_LEN_DIFF_RATIO = 0.2
 FUZZY_MIN_LEN = 15
-FUZZY_MAX_LEN = 30
+FUZZY_MAX_LEN = 40
 FUZZY_K = 2000
 FUZZY_M = 30
+PROSE_LINE_MIN_CHARS = 40
 
 # List or set of PDF filenames for which to enable debug output
 # Add PDF filenames (e.g. {'file1.pdf', 'file2.pdf'}) to enable debug for specific files
@@ -72,6 +81,16 @@ _synonym_separator_re = re.compile(r'[|;,\t]')
 _metabolite_token_re = re.compile(r'\b[\w][\w\-′″‴⁗\'\"/:\(\),\.]*[\w]\b|\b\w\b')
 
 # Translation table for Greek letters and primes
+_ligature_translation = str.maketrans({
+    'ﬀ': 'ff',
+    'ﬁ': 'fi',
+    'ﬂ': 'fl',
+    'ﬃ': 'ffi',
+    'ﬄ': 'ffl',
+    'ﬅ': 'st',
+    'ﬆ': 'st',
+})
+
 _greek_translation = str.maketrans({
     'α': 'alpha', 'β': 'beta', 'γ': 'gamma', 'δ': 'delta', 'ε': 'epsilon',
     'ζ': 'zeta', 'η': 'eta', 'θ': 'theta', 'ι': 'iota', 'κ': 'kappa',
@@ -98,7 +117,7 @@ TECHNIQUE_PATTERNS = {
 
 @lru_cache(maxsize=4096)
 def normalize(text):
-    text = text.lower().translate(_greek_translation)
+    text = text.lower().translate(_ligature_translation).translate(_greek_translation)
     text = _normalize_re.sub(' ', text)
     return ' '.join(text.split())
 
@@ -162,6 +181,37 @@ def generate_ngrams(tokens, max_n=MAX_NGRAM):
         for n in range(1, min(max_n + 1, len(tokens) - i + 1)):
             ngram = ' '.join(tokens[i:i+n])
             ngrams.append(ngram)
+    return ngrams
+
+def split_text_units(text, prose_line_min_chars=PROSE_LINE_MIN_CHARS):
+    """Split text into units that n-grams must not span.
+
+    Short lines (table cells, headings) end a unit; long lines are treated as
+    wrapped prose and joined with the next line.
+    """
+    text = _hyphen_break_re.sub('', text)
+    units, current = [], []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            if current:
+                units.append(' '.join(current))
+                current = []
+            continue
+        current.append(line)
+        if len(line) < prose_line_min_chars:
+            units.append(' '.join(current))
+            current = []
+    if current:
+        units.append(' '.join(current))
+    return units
+
+
+def generate_unit_ngrams(text, token_min_len=TOKEN_MIN_LEN, max_n=MAX_NGRAM):
+    ngrams = []
+    for unit in split_text_units(text):
+        tokens = extract_metabolite_tokens(unit, token_min_len=token_min_len)
+        ngrams.extend(generate_ngrams(tokens, max_n=max_n))
     return ngrams
 
 
@@ -388,59 +438,155 @@ def get_logp(inchikey):
         pass
     return None
 
-def extract_sections(text):
-    known_headers = {
+def _is_bold_font(font_name: str) -> bool:
+    value = (font_name or "").lower()
+    return any(token in value for token in ("bold", "black", "heavy", "demi", "semibold"))
+
+
+def extract_text_with_bold_lines(pdf_path):
+    text = extract_text(pdf_path)
+    bold_lines = set()
+
+    try:
+        for page in extract_pages(pdf_path):
+            for element in page:
+                if not isinstance(element, LTTextContainer):
+                    continue
+                for line in element:
+                    if not isinstance(line, LTTextLine):
+                        continue
+                    line_text = line.get_text().strip()
+                    if not line_text:
+                        continue
+
+                    total_chars = 0
+                    bold_chars = 0
+                    for char in line:
+                        if isinstance(char, LTChar):
+                            total_chars += 1
+                            if _is_bold_font(getattr(char, "fontname", "")):
+                                bold_chars += 1
+
+                    if total_chars and (bold_chars / total_chars) >= 0.5:
+                        bold_lines.add(line_text)
+    except Exception:
+        pass
+
+    return text, bold_lines
+
+
+def extract_sections(text, bold_lines=None, return_header_meta=False):
+    canonical_headers = {
         'abstract': 'abstract',
+        'summary': 'abstract',
         'introduction': 'introduction',
+        'background': 'introduction',
         'materials and methods': 'materialsandmethods',
+        'materials & methods': 'materialsandmethods',
         'material and methods': 'materialsandmethods',
+        'materials methods': 'materialsandmethods',
         'methods': 'materialsandmethods',
+        'methodology': 'materialsandmethods',
+        'experimental methods': 'materialsandmethods',
         'results': 'results',
+        'results and discussion': 'results',
+        'results & discussion': 'results',
+        'results discussion': 'results',
+        'results and analysis': 'results',
+        'results & analysis': 'results',
+        'results analysis': 'results',
         'keywords': 'keywords',
+        'key words': 'keywords',
         'discussion': 'discussion',
         'conclusion': 'conclusion',
+        'conclusions': 'conclusion',
         'references': 'references',
+        'bibliography': 'references',
+        'literature cited': 'references',
     }
 
-    merged_variants = ['results and discussion', 'results & discussion', 'results discussion']
+    bold_norm = {
+        re.sub(r'\s+', ' ', b.strip()).lower()
+        for b in (bold_lines or set())
+        if b and b.strip()
+    }
 
-    sections = {}
-    current_header = 'preamble'
-    buffer_lines = []
+    def parse_header(raw: str):
+        line = re.sub(r'\s+', ' ', raw).strip()  # folds \xa0 and other Unicode spaces
+        m = re.match(
+            r'^(?:\(?\s*(?:\d+(?:\.\d+)*|[IVXLCM]+)\s*[\.)]?\s+)?(?P<header>[A-Z][A-Za-z&\-\s]{2,})\s*:?\s*$',
+            line,
+        )
+        if not m:
+            return None, None
 
-    def flush():
-        if buffer_lines:
-            sections[current_header] = '\n'.join(buffer_lines).strip()
-            buffer_lines.clear()
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            buffer_lines.append(raw_line)
-            continue
-        norm = re.sub(r'[^a-z& ]', '', line.lower())
+        header = m.group('header')
+        norm = re.sub(r'[^a-z& ]', '', header.lower())
         norm = re.sub(r'\s+', ' ', norm).strip()
-        if norm in merged_variants:
-            flush()
-            current_header = 'results'
-            continue
-        if norm in known_headers:
-            flush()
-            current_header = known_headers[norm]
-            continue
-        if line.isupper() and len(line) >= 3 and len(line.split()) <= 6:
-            flush()
-            current_header = re.sub(r'\s+', '', line.lower())
-            continue
-        buffer_lines.append(raw_line)
-    flush()
+        return canonical_headers.get(norm), header
 
-    if 'results' not in sections and 'discussion' in sections:
-        sections['results'] = sections['discussion']
+    def is_bold_header(line: str, header_text: str) -> bool:
+        line_norm = re.sub(r'\s+', ' ', line.strip()).lower()
+        header_norm = re.sub(r'\s+', ' ', header_text.strip()).lower()
+        return line_norm in bold_norm or header_norm in bold_norm
 
-    return sections
+    def parse_sections(require_bold: bool):
+        sections = {}
+        header_meta = {}
+        current_header = 'preamble'
+        buffer_lines = []
 
+        def flush():
+            if buffer_lines:
+                sections[current_header] = '\n'.join(buffer_lines).strip()
+                buffer_lines.clear()
 
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                buffer_lines.append(raw_line)
+                continue
+
+            parsed_header, header_text = parse_header(line)
+            if parsed_header:
+                if require_bold and not is_bold_header(line, header_text):
+                    buffer_lines.append(raw_line)
+                    continue
+                flush()
+                current_header = parsed_header
+                if parsed_header not in header_meta:
+                    header_meta[parsed_header] = header_text.strip()
+                continue
+
+            buffer_lines.append(raw_line)
+
+        flush()
+        return sections, header_meta
+
+    strict_sections, strict_header_meta = parse_sections(require_bold=bool(bold_norm))
+    has_canonical_header = any(
+        key in strict_sections
+        for key in (
+            'abstract',
+            'introduction',
+            'materialsandmethods',
+            'results',
+            'keywords',
+            'discussion',
+            'conclusion',
+            'references',
+        )
+    )
+
+    if has_canonical_header:
+        if return_header_meta:
+            return strict_sections, strict_header_meta
+        return strict_sections
+
+    fallback_sections, fallback_header_meta = parse_sections(require_bold=False)
+    if return_header_meta:
+        return fallback_sections, fallback_header_meta
+    return fallback_sections
 def extract_insect_species(section_text, insect_db, debug_pdf=None):
     genus_species_in_db = set()
     genus_species_matches = set()
@@ -499,16 +645,19 @@ def extract_techniques(text):
 
 
 @lru_cache(maxsize=128)
-def _cached_extract_text(pdf_path):
-    return extract_text(pdf_path)
+def _cached_extract_text_with_bold_lines(pdf_path):
+    return extract_text_with_bold_lines(pdf_path)
 
 
 def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg):
     pdf_name = os.path.basename(pdf_path)
     start_time = datetime.now()
     print(f"[{start_time:%d-%m-%Y %H:%M}]" f"Starting PDF: {pdf_name}")
-    text = _cached_extract_text(pdf_path) if pdf_name in debug_pdfs else extract_text(pdf_path)
-    sections = extract_sections(text)
+    if pdf_name in debug_pdfs:
+        text, bold_lines = _cached_extract_text_with_bold_lines(pdf_path)
+    else:
+        text, bold_lines = extract_text_with_bold_lines(pdf_path)
+    sections, section_headers = extract_sections(text, bold_lines=bold_lines, return_header_meta=True)
 
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     title_block = ' '.join(lines[:10])
@@ -535,21 +684,23 @@ def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg)
     if not normalized_insect_species:
         return None
 
-    metabolite_sections = [
-        title_block,
-        sections.get('abstract', ''),
-        sections.get('results', ''),
-        sections.get('keywords', ''),
-        sections.get('discussion', ''),
-        sections.get('conclusion', '')
-            ]
-    relevant_metabolite_text = ' '.join(metabolite_sections)
+    metabolite_sources = [
+        ('title', 'Title block', title_block),
+        ('abstract', section_headers.get('abstract', 'Abstract'), sections.get('abstract', '')),
+        ('results', section_headers.get('results', 'Results'), sections.get('results', '')),
+        ('keywords', section_headers.get('keywords', 'Keywords'), sections.get('keywords', '')),
+    ]
 
-    tokens = extract_metabolite_tokens(relevant_metabolite_text, token_min_len=cfg['token_min_len'])
-    ngrams = generate_ngrams(tokens, max_n=cfg['max_n'])
     queries_by_normalized = defaultdict(set)
-    for ng in ngrams:
-        queries_by_normalized[normalize(ng)].add(ng)
+    section_headers_by_query = defaultdict(set)
+    for _, source_header, source_text in metabolite_sources:
+        if not source_text:
+            continue
+        ngrams = generate_unit_ngrams(source_text, token_min_len=cfg['token_min_len'], max_n=cfg['max_n'])
+        for ng in ngrams:
+            norm_ng = normalize(ng)
+            queries_by_normalized[norm_ng].add(ng)
+            section_headers_by_query[norm_ng].add(source_header)
     norm_ngrams = set(queries_by_normalized)
 
     matched = []
@@ -558,6 +709,7 @@ def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg)
     exact_matches_by_id = {}
     exact_queries_by_id = defaultdict(set)
     exact_terms_by_id = defaultdict(set)
+    exact_source_headers_by_id = defaultdict(set)
     for ng in norm_ngrams:
         cached = POSITIVE_MATCH_CACHE.get(ng)
         if cached and cached.get("MATCH_TYPE") == "EXACT":
@@ -579,6 +731,7 @@ def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg)
         matched_norm_ngrams.add(ng)
         exact_queries_by_id[hmdb_id].update(queries_by_normalized[ng])
         exact_terms_by_id[hmdb_id].add(entry.get("MATCHED_TERM", ng))
+        exact_source_headers_by_id[hmdb_id].update(section_headers_by_query.get(ng, set()))
         if hmdb_id not in seen_hmdb_ids:
             seen_hmdb_ids.add(hmdb_id)
             entry_copy = entry.copy()
@@ -593,6 +746,7 @@ def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg)
     for hmdb_id, entry in exact_matches_by_id.items():
         entry["FUZZY_QUERY"] = '\n'.join(sorted(exact_queries_by_id[hmdb_id]))
         entry["MATCHED_TERM"] = '\n'.join(sorted(exact_terms_by_id[hmdb_id]))
+        entry["SOURCE_SECTION_HEADER"] = '\n'.join(sorted(exact_source_headers_by_id[hmdb_id]))
         
     # FUZZY FALLBACK
     non_matched_ngrams = [
@@ -692,6 +846,7 @@ def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg)
         entry_copy["FUZZY_QUERY"] = candidate
         entry_copy["FUZZY_MATCH"] = best_match
         entry_copy["MATCHED_TERM"] = entry.get("MATCHED_TERM", best_match)
+        entry_copy["SOURCE_SECTION_HEADER"] = '\n'.join(sorted(section_headers_by_query.get(candidate_norm, set())))
         POSITIVE_MATCH_CACHE[candidate] = entry_copy.copy()
         
         matched.append(entry_copy)
@@ -750,6 +905,7 @@ def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg)
     'Match type': m.get('MATCH_TYPE',''),
     'Fuzzy query': m.get('FUZZY_QUERY',''),
     'Fuzzy match': m.get('FUZZY_MATCH'),
+    'Source section header': m.get('SOURCE_SECTION_HEADER', ''),
     'stress sources': ', '.join(sorted(set(s for s in stress_sources if s))),
     'insect species': ', '.join(normalized_insect_species),
     'DOI references': doi_reference,
@@ -934,9 +1090,35 @@ def main():
 
         df_pdf_summary = pd.DataFrame(per_pdf_rows).sort_values('DOI references')
 
+        def _make_sheet_name(base_name, used_names):
+            safe = re.sub(r'[\\/*?:\[\]]', '_', str(base_name or '').strip())
+            safe = safe[:31] if safe else 'pdf'
+            if not safe:
+                safe = 'pdf'
+            candidate = safe
+            idx = 1
+            while candidate in used_names:
+                suffix = f"_{idx}"
+                candidate = f"{safe[:31 - len(suffix)]}{suffix}"
+                idx += 1
+            used_names.add(candidate)
+            return candidate
+
         with pd.ExcelWriter(OUTPUT_XLSX, engine='openpyxl') as writer:
             df.to_excel(writer, sheet_name='metabolite_hits', index=False)
             df_pdf_summary.to_excel(writer, sheet_name='per_pdf_summary', index=False)
+
+            used_sheet_names = {'metabolite_hits', 'per_pdf_summary'}
+            for doi, doi_df in df.groupby('DOI references', dropna=False):
+                doi_value = str(doi or '').strip()
+                if not doi_value:
+                    doi_value = 'unknown_doi'
+                per_pdf_df = doi_df.sort_values(
+                    by=['Source section header', 'Metabolite name'],
+                    na_position='last'
+                )
+                sheet_name = _make_sheet_name(doi_value, used_sheet_names)
+                per_pdf_df.to_excel(writer, sheet_name=sheet_name, index=False)
         print(f"Results saved to {OUTPUT_XLSX}")
     else:
         print("No metabolites extracted from any PDFs.")
