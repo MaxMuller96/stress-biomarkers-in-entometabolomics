@@ -35,7 +35,7 @@ POSITIVE_MATCH_CACHE = {}
 NEGATIVE_MATCH_CACHE = set()
 
 # Paths (update as needed; can be overridden via CLI)
-PDF_DIR = r"D:/data/Max/stress-biomarkers-in-entometabolomics/pdfs_crossval2"
+PDF_DIR = r"D:/data/Max/stress-biomarkers-in-entometabolomics/pdfs"
 HMDB_PATH = r"D:/data/Max/stress-biomarkers-in-entometabolomics/hmdb_metabolites/hmdb_metabolites.xml"
 LIPDMAPS_PATH = r"D:/data/Max/stress-biomarkers-in-entometabolomics/lipidmaps/lipidmaps.sdf"
 TAXON_PATH = r"D:/data/Max/stress-biomarkers-in-entometabolomics/Taxon/Taxon.txt"
@@ -114,6 +114,26 @@ TECHNIQUE_PATTERNS = {
     "NMR": re.compile(r"\bNMR\b|\bnuclear magnetic resonance\b", re.IGNORECASE),
 }
 
+# dipeptides are rarely annotated in metabolomics studies, but are still omnipresent in the dataset due to wrong fuzzy matching. We will remove these.  
+
+AMINO_ACIDS = (
+    "alanine", "arginine", "asparagine", "aspartate",
+    "aspartic acid", "cysteine", "glutamate",
+    "glutamic acid", "glutamine", "glycine",
+    "histidine", "isoleucine", "leucine", "lysine",
+    "methionine", "phenylalanine", "proline",
+    "serine", "threonine", "tryptophan",
+    "tyrosine", "valine"
+)
+
+AMINO_ACID_PREFIXES = (
+    "alanyl", "arginyl", "asparaginyl", "aspartyl",
+    "cysteinyl", "glutamyl", "glutaminyl", "glycyl",
+    "histidyl", "isoleucyl", "leucyl", "lysyl",
+    "methionyl", "phenylalanyl", "prolyl",
+    "seryl", "threonyl", "tryptophyl",
+    "tyrosyl", "valyl"
+)
 
 @lru_cache(maxsize=4096)
 def normalize(text):
@@ -151,6 +171,56 @@ def load_exact_exceptions(path="exact_exceptions.txt"):
         }
 
 EXCLUDED_EXACT_QUERIES = load_exact_exceptions()
+
+def is_implicit_dipeptide(name):
+    name = normalize(name)
+
+    # Remove D/L stereochemical prefixes
+    name = re.sub(
+        r"(?<!\w)[dl]-",
+        "",
+        name
+    )
+
+    # Normalize separators
+    name = re.sub(r"[-\s]+", " ", name).strip()
+
+    normalized_amino_acids = {
+        re.sub(r"[-\s]+", " ", aa)
+        for aa in AMINO_ACIDS
+    }
+
+    # Check whether the entire name consists of
+    # exactly two amino acid names
+    for aa1 in normalized_amino_acids:
+        for aa2 in normalized_amino_acids:
+
+            if name == f"{aa1} {aa2}":
+                return True
+
+    return False
+
+def is_dipeptide(entry):
+    name = normalize(entry.get("NAME", ""))
+
+    if is_implicit_dipeptide(name):
+        return True
+    
+    # Remove stereochemical prefixes
+    name = re.sub(r"^(?:l-|d-)", "", name)
+
+    for prefix in AMINO_ACID_PREFIXES:
+        if name.startswith(prefix + "-"):
+            remainder = name[len(prefix) + 1:]
+
+            remainder = re.sub(
+                r"^(?:l-|d-)", "", remainder
+            )
+
+            if remainder in AMINO_ACIDS:
+                return True
+
+    return False
 
 def extract_words(text):
     text = _hyphen_break_re.sub('', text)
@@ -823,6 +893,11 @@ def process_pdf(pdf_path, combined_db, insect_db, genus_to_species_counter, cfg)
 
         entry = combined_db[best_match]
 
+        # Reject dipeptides from fuzzy matching and add them to the negative cache to avoid repeated fuzzy matching attempts.
+        if is_dipeptide(entry):
+            NEGATIVE_MATCH_CACHE.add(candidate)
+            continue
+
         name = normalize(entry["NAME"])
 
         if name in EXCLUDED_METABOLITES:
@@ -1017,7 +1092,9 @@ def main():
                         new = set(v.split(', ')) if v else set()
                         merged[key][k] = ', '.join(sorted(s.strip() for s in (old | new) if s.strip()))
 
-        df = pd.DataFrame(all_results)
+        df = pd.DataFrame(merged.values())
+        df_per_paper = pd.DataFrame(all_results)
+
         print("MERGED RESULTS" ,len(df))
         df["n_papers"] = df["DOI references"].apply(
             lambda x: len(
@@ -1105,12 +1182,12 @@ def main():
             return candidate
 
         with pd.ExcelWriter(OUTPUT_XLSX, engine='openpyxl') as writer:
-            df.to_excel(writer, sheet_name='metabolite_hits', index=False)
-            df_pdf_summary.to_excel(writer, sheet_name='per_pdf_summary', index=False)
+            df.to_excel(writer, sheet_name='metabolite_hits', index=False) # Merged metabolite overview
+            df_pdf_summary.to_excel(writer, sheet_name='per_pdf_summary', index=False) # per paper summary
 
-            used_sheet_names = {'metabolite_hits', 'per_pdf_summary'}
-            for doi, doi_df in df.groupby('DOI references', dropna=False):
-                doi_value = str(doi or '').strip()
+            used_sheet_names = {'metabolite_hits', 'per_pdf_summary'} # individual DOI sheets
+            for doi, doi_df in df_per_paper.groupby('DOI references', dropna=False):
+                doi_value = str(doi).strip() if pd.notna(doi) else ''
                 if not doi_value:
                     doi_value = 'unknown_doi'
                 per_pdf_df = doi_df.sort_values(

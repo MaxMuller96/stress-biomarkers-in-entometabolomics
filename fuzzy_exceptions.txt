@@ -101,3 +101,5 @@ glutamate activated
 aldehyde
 dicarboxylate
 glutamate precursor
+nine glyoxylate
+included glutamate

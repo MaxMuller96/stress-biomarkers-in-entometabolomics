@@ -43,6 +43,7 @@ glutamate phosphoric
 acetate choline
 sphinganine palmitoyl
 diamide
+nylon
 
 
 
